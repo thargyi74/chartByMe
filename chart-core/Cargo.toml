@@ -1,0 +1,16 @@
+[package]
+name = "chart-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chart-common = { path = "../chart-common" }
+chart-data = { path = "../chart-data" }
+wgpu = { workspace = true }
+egui = { workspace = true }
+nalgebra = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+
+[features]
+default = []
