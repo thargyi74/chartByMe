@@ -1,0 +1,14 @@
+[package]
+name = "chart-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chart-common = { path = "../chart-common" }
+chart-core = { path = "../chart-core" }
+chart-data = { path = "../chart-data" }
+eframe = { workspace = true, features = ["default"] }
+egui = { workspace = true }
+tokio = { version = "1.0", features = ["full"] }
+serde = { workspace = true }
+anyhow = { workspace = true }
