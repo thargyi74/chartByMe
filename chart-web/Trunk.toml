@@ -1,0 +1,14 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[watch]
+# Automatically reload browser when files change
+watch = ["src", "index.html"]
+
+[serve]
+# What port to serve on
+port = 8080
+
+# Open browser automatically
+open = true
