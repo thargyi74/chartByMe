@@ -86,3 +86,17 @@ pub fn run(start: DateTime<Utc>, step: i64, count: i64) -> Vec<Candle> {
         .map(|i| flat(start + Duration::minutes(step * i), 100.0 + i as f64 * 0.01, 10.0))
         .collect()
 }
+
+/// Prior sessions 06-29 and 06-30 as 30m bars (plus one 07-01 bar that must
+/// be ignored), and 07-01 seeded with 1m bars 13:30–14:44.
+pub fn provider_on_july_1() -> FakeProvider {
+    let mut thirty = run(utc(2026, 6, 29, 13, 30), 30, 13);
+    thirty.extend(run(utc(2026, 6, 30, 13, 30), 30, 13));
+    thirty.extend(run(utc(2026, 7, 1, 13, 30), 30, 1));
+    FakeProvider {
+        days: summer_days(),
+        history: HashMap::from([(TimeFrame::M30, thirty)]),
+        live_minutes: Mutex::new(run(utc(2026, 7, 1, 13, 30), 1, 75)),
+        ..Default::default()
+    }
+}
