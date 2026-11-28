@@ -87,7 +87,7 @@ The two apps share **no** rendering or interaction code. Each draws with `egui::
 
 ### Cross-file gotchas
 
-- **Alpaca calendar JSON shape is unconfirmed.** Alpaca's calendar docs page was missing, so `chart-data/src/alpaca/fixtures/calendar.json` is hand-written. Replace it with a recorded response and fix `parse_calendar` if the shape differs.
+- **Alpaca fixtures are hand-written.** `chart-data/src/alpaca/fixtures/*.json` were written from the docs (the calendar docs page was missing). A real run on 2026-11-28 parsed Alpaca's live calendar and bars responses successfully, so the shapes match. Recorded responses would still make better regression fixtures.
 - **Two sample-data generators.** `chart-web::generate_sample_data` reimplements the `chart-data` random walk with `js_sys::Math::random`, so it is not seedable and starts at a fixed 2022-01-01 timestamp. `chart-data::DataGenerator` ends at `Utc::now()`. Keep them in sync manually. chart-web can't simply depend on chart-data as-is. chart-data's default `alpaca` feature (tokio `full`, reqwest, tokio-tungstenite) won't build for wasm32. The pure modules (`session`, `bars`, `live`) don't need it, so `default-features = false` is the starting point.
 - **Theme colors live in four places.** There are hex strings in `chart_common::ThemeConfig`, `[u8;3]` in `chart_core::Theme`, and hardcoded `Color32::from_rgb(38,166,154)` / `(239,83,80)` in both apps. Neither theme type is used by a UI.
 - **Desktop controls are no-ops.** `ChartEngine::get_config()` returns `&ChartConfig` and there is no setter, so the desktop symbol, timeframe and chart-type widgets edit temporary copies.
