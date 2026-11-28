@@ -18,7 +18,7 @@ fn main() -> Result<(), eframe::Error> {
             // Setup custom fonts if needed
             configure_fonts(&cc.egui_ctx);
             
-            Box::new(ChartByMeApp::new(cc))
+            Ok(Box::new(ChartByMeApp::new(cc)))
         }),
     )
 }
