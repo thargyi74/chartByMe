@@ -2,6 +2,9 @@ pub mod providers;
 pub mod generators;
 pub mod cache;
 pub mod processors;
+pub mod session;
+pub mod bars;
+pub mod live;
 
 use chart_common::*;
 
