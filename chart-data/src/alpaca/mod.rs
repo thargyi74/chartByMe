@@ -1,8 +1,10 @@
 //! Alpaca market data: historical bars, market calendar and the live stream.
 
 pub mod rest;
+pub mod stream;
 
 pub use rest::*;
+pub use stream::*;
 
 use crate::session::TradingDay;
 use crate::{FeedRole, LiveEvent, MarketDataProvider};
@@ -69,9 +71,24 @@ impl MarketDataProvider for AlpacaProvider {
         self.rest.calendar(start, end).await
     }
 
-    fn live(&self, _symbol: &str) -> mpsc::Receiver<LiveEvent> {
-        // Finished with the stream client; until then the channel closes at once.
-        let (_tx, rx) = mpsc::channel(1);
+    fn live(&self, symbol: &str) -> mpsc::Receiver<LiveEvent> {
+        let (tx, rx) = mpsc::channel(1024);
+        let (target, symbol) = if self.test_stream {
+            (StreamTarget::Test, TEST_SYMBOL.to_string())
+        } else {
+            let target = match self.live_feed {
+                Feed::Iex => StreamTarget::Iex,
+                Feed::Sip => StreamTarget::Sip,
+            };
+            (target, symbol.to_string())
+        };
+        tokio::spawn(run_stream(
+            stream_url(target).to_string(),
+            self.creds.clone(),
+            symbol,
+            tx,
+            backoff_delay,
+        ));
         rx
     }
 }
