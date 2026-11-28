@@ -4,7 +4,8 @@ members = [
     "chart-data", 
     "chart-core",
     "chart-desktop",
-    "chart-web"
+    "chart-web",
+    "chart-server"
 ]
 resolver = "2"
 

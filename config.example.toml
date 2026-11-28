@@ -1,0 +1,30 @@
+# ChartByMe live data settings.
+# Copy this file to config.local.toml (git ignores that file) and fill in your
+# Alpaca API key. The environment variables APCA_API_KEY_ID and
+# APCA_API_SECRET_KEY override the key values below.
+
+[alpaca]
+key_id = "YOUR_ALPACA_KEY_ID"
+secret_key = "YOUR_ALPACA_SECRET_KEY"
+
+# true for paper-trading keys, false for live-account keys.
+# (It picks which Alpaca host serves the market calendar.)
+paper = true
+
+# "iex" = IEX exchange only (free plan). "sip" = all exchanges.
+# On the free plan, history_feed = "sip" works for data older than 15 minutes;
+# live_feed = "sip" needs the paid plan.
+history_feed = "iex"
+live_feed = "iex"
+
+# true = Alpaca's always-on test stream (fake symbol FAKEPACA), for trying the
+# live chart outside market hours. Prices are fake.
+test_stream = false
+
+[server]
+# The helper listens on 127.0.0.1 only.
+port = 8787
+# Minimum number of bars of history to load for each timeframe.
+history_bars = 1000
+# Where `trunk build --release` puts the web app.
+dist_dir = "chart-web/dist"
