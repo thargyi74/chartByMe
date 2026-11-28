@@ -1,3 +1,4 @@
+mod feed;
 mod utils;
 
 use wasm_bindgen::prelude::*;
@@ -19,7 +20,8 @@ pub fn greet() {
 }
 
 use chrono::{Utc, TimeZone, Duration};
-use chart_common::{Candle, ChartConfig, ChartType, TimeFrame};
+use chart_common::view::{candle_at_x, follow_start, price_ticks, upsert_candle};
+use chart_common::{format_new_york, Candle, ChartConfig, ChartType, FeedStatus, ServerMessage, TimeFrame};
 
 /// Chart view state for panning and zooming
 #[derive(Debug, Clone)]
@@ -136,12 +138,7 @@ impl ChartRenderer {
         min_price: f64,
         max_price: f64,
     ) {
-        let price_range = max_price - min_price;
-        let step_count = 8;
-        let price_step = price_range / step_count as f64;
-        
-        for i in 0..=step_count {
-            let price = min_price + (i as f64 * price_step);
+        for price in price_ticks(min_price, max_price, 8) {
             let y = Self::price_to_y(price, min_price, max_price, rect);
             
             // Draw price line
@@ -151,7 +148,7 @@ impl ChartRenderer {
             );
             
             // Draw price label
-            let text = format!("{:.0}", price);
+            let text = format!("{:.2}", price);
             ui.painter().text(
                 egui::pos2(rect.right() + 5.0, y),
                 egui::Align2::LEFT_CENTER,
@@ -168,6 +165,7 @@ impl ChartRenderer {
         rect: egui::Rect,
         price: f64,
         candle: Option<&Candle>,
+        timeframe: TimeFrame,
     ) {
         let crosshair_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 128);
         
@@ -201,12 +199,13 @@ impl ChartRenderer {
         // Candle info tooltip
         if let Some(candle) = candle {
             let tooltip_text = format!(
-                "O: {:.2}\nH: {:.2}\nL: {:.2}\nC: {:.2}\nV: {:.0}",
+                "{}\nO: {:.2}\nH: {:.2}\nL: {:.2}\nC: {:.2}\nV: {:.0}",
+                format_new_york(candle.timestamp, timeframe),
                 candle.open, candle.high, candle.low, candle.close, candle.volume
             );
             
             let tooltip_pos = egui::pos2(pos.x + 10.0, pos.y - 50.0);
-            let tooltip_rect = egui::Rect::from_min_size(tooltip_pos, egui::vec2(100.0, 70.0));
+            let tooltip_rect = egui::Rect::from_min_size(tooltip_pos, egui::vec2(140.0, 84.0));
             
             painter.rect_filled(
                 tooltip_rect,
@@ -321,18 +320,103 @@ pub struct ChartByMeWebApp {
     interaction: ChartInteraction,
     show_sidebar: bool,
     show_toolbar: bool,
+    /// Live connection to chart-server; `None` while reconnecting or offline.
+    feed: Option<feed::LiveFeed>,
+    status: Option<FeedStatus>,
+    /// Keep the newest candle in view as live bars arrive.
+    following: bool,
+    /// Showing generated sample data instead of the live feed.
+    sample_mode: bool,
+    last_connect_attempt: f64,
 }
 
 impl ChartByMeWebApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let config = ChartConfig {
+            // 1-minute bars are the main view.
+            timeframe: TimeFrame::M1,
+            ..ChartConfig::default()
+        };
+        let mut feed = feed::LiveFeed::connect(&cc.egui_ctx);
+        if let Some(feed) = feed.as_mut() {
+            feed.subscribe(config.timeframe);
+        }
         Self {
-            config: ChartConfig::default(),
-            data: generate_sample_data(500),
+            config,
+            data: Vec::new(),
             view: ChartView::default(),
             interaction: ChartInteraction::default(),
             show_sidebar: true,
             show_toolbar: true,
+            feed,
+            status: None,
+            following: true,
+            sample_mode: false,
+            last_connect_attempt: 0.0,
         }
+    }
+
+    /// Applies helper messages, reconnecting every 2 s while disconnected.
+    fn poll_feed(&mut self, ctx: &egui::Context) {
+        if self.sample_mode {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let Some(feed) = self.feed.as_mut() else {
+            if now - self.last_connect_attempt >= 2.0 {
+                self.last_connect_attempt = now;
+                self.feed = feed::LiveFeed::connect(ctx);
+                if let Some(feed) = self.feed.as_mut() {
+                    feed.subscribe(self.config.timeframe);
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            return;
+        };
+        let (messages, closed) = feed.poll();
+        for msg in messages {
+            self.apply(msg);
+        }
+        if closed {
+            self.feed = None;
+            self.status = None;
+            self.last_connect_attempt = now;
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+    }
+
+    fn apply(&mut self, msg: ServerMessage) {
+        // A late message for a timeframe we just switched away from.
+        if msg.timeframe().is_some_and(|tf| tf != self.config.timeframe) {
+            return;
+        }
+        match msg {
+            ServerMessage::History { candles, .. } => self.data = candles,
+            ServerMessage::Bar { candle, .. } => upsert_candle(&mut self.data, candle),
+            ServerMessage::Status { status } => self.status = Some(status),
+        }
+        if self.following {
+            self.view.start_index = follow_start(self.data.len(), self.view.visible_candles);
+        }
+    }
+
+    fn status_text(&self) -> String {
+        if self.sample_mode {
+            "Sample data (offline)".to_string()
+        } else {
+            self.status
+                .as_ref()
+                .map(FeedStatus::text)
+                .unwrap_or_else(|| FeedStatus::Reconnecting.text())
+        }
+    }
+
+    fn use_sample_data(&mut self, count: usize) {
+        self.sample_mode = true;
+        self.feed = None;
+        self.following = false;
+        self.data = generate_sample_data(count);
+        self.view = ChartView::default();
     }
     
     fn update_view(&mut self) {
@@ -349,6 +433,9 @@ impl ChartByMeWebApp {
 
 impl eframe::App for ChartByMeWebApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_feed(ctx);
+        let status_text = self.status_text();
+
         // Top menu bar
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -368,20 +455,19 @@ impl eframe::App for ChartByMeWebApp {
                 
                 ui.menu_button("Data", |ui| {
                     if ui.button("Generate 100 Candles").clicked() {
-                        self.data = generate_sample_data(100);
-                        self.view = ChartView::default();
+                        self.use_sample_data(100);
                     }
                     if ui.button("Generate 500 Candles").clicked() {
-                        self.data = generate_sample_data(500);
-                        self.view = ChartView::default();
+                        self.use_sample_data(500);
                     }
                     if ui.button("Generate 1000 Candles").clicked() {
-                        self.data = generate_sample_data(1000);
-                        self.view = ChartView::default();
+                        self.use_sample_data(1000);
                     }
                 });
                 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(status_text);
+                    ui.separator();
                     ui.label("ChartByMe Web");
                 });
             });
@@ -392,11 +478,12 @@ impl eframe::App for ChartByMeWebApp {
             egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Symbol:");
-                    ui.text_edit_singleline(&mut self.config.symbol);
+                    ui.label("SPY");
                     
                     ui.separator();
                     
                     ui.label("Timeframe:");
+                    let timeframe_before = self.config.timeframe;
                     egui::ComboBox::from_id_source("timeframe")
                         .selected_text(format!("{:?}", self.config.timeframe))
                         .show_ui(ui, |ui| {
@@ -408,6 +495,21 @@ impl eframe::App for ChartByMeWebApp {
                             ui.selectable_value(&mut self.config.timeframe, TimeFrame::H4, "4h");
                             ui.selectable_value(&mut self.config.timeframe, TimeFrame::D1, "1d");
                         });
+                    if self.config.timeframe != timeframe_before {
+                        self.data.clear();
+                        self.following = true;
+                        if let Some(feed) = self.feed.as_mut() {
+                            feed.subscribe(self.config.timeframe);
+                        }
+                    }
+
+                    if !self.following && !self.sample_mode {
+                        ui.separator();
+                        if ui.button("Jump to live").clicked() {
+                            self.following = true;
+                            self.view.start_index = follow_start(self.data.len(), self.view.visible_candles);
+                        }
+                    }
                 });
             });
         }
@@ -442,7 +544,12 @@ impl eframe::App for ChartByMeWebApp {
                         
                         ui.horizontal(|ui| {
                             ui.label("Start Index:");
-                            ui.add(egui::DragValue::new(&mut self.view.start_index).range(0..=self.data.len().saturating_sub(1)));
+                            if ui
+                                .add(egui::DragValue::new(&mut self.view.start_index).range(0..=self.data.len().saturating_sub(1)))
+                                .changed()
+                            {
+                                self.following = false;
+                            }
                         });
                         
                         ui.checkbox(&mut self.view.auto_scale, "Auto Scale");
@@ -481,6 +588,9 @@ impl eframe::App for ChartByMeWebApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("ChartByMe Web Chart");
             
+            // Keep the window valid if the data shrank (e.g. a timeframe switch).
+            self.view.start_index = self.view.start_index.min(self.data.len().saturating_sub(1));
+
             // Update chart view
             self.update_view();
             
@@ -541,20 +651,12 @@ impl eframe::App for ChartByMeWebApp {
                 if let Some(crosshair_pos) = self.interaction.crosshair_pos {
                     let price_ratio = (crosshair_pos.y - chart_rect.top()) / chart_rect.height();
                     let price = self.view.price_range.1 - (price_ratio as f64 * (self.view.price_range.1 - self.view.price_range.0));
-                    let candle_index = ((crosshair_pos.x - chart_rect.left()) / chart_rect.width() * self.view.visible_candles as f32).round() as usize;
-                    
-                    // Clamp to visible range
                     let start_index = self.view.start_index;
-                    let end_index = (start_index + self.view.visible_candles).min(self.data.len());
-                    let visible_range = start_index..end_index;
+                    let drawn = (start_index + self.view.visible_candles).min(self.data.len()).saturating_sub(start_index);
+                    let fraction = (crosshair_pos.x - chart_rect.left()) / chart_rect.width();
+                    let candle = candle_at_x(fraction, start_index, drawn, self.data.len()).map(|i| &self.data[i]);
                     
-                    let candle = if visible_range.contains(&candle_index) {
-                        Some(&self.data[candle_index])
-                    } else {
-                        None
-                    };
-                    
-                    ChartRenderer::render_crosshair(&painter, crosshair_pos, chart_rect, price, candle);
+                    ChartRenderer::render_crosshair(&painter, crosshair_pos, chart_rect, price, candle, self.config.timeframe);
                 }
             }
             
@@ -569,7 +671,8 @@ impl eframe::App for ChartByMeWebApp {
                 self.interaction.crosshair_pos = None;
             }
             
-            if response.dragged() {
+            if response.dragged() && response.drag_delta().x != 0.0 {
+                self.following = false;
                 let delta_x = response.drag_delta().x;
                 let candles_per_pixel = self.view.visible_candles as f32 / chart_rect.width();
                 let candle_delta = (delta_x * candles_per_pixel) as i32;
@@ -587,7 +690,10 @@ impl eframe::App for ChartByMeWebApp {
                         let zoom_factor = if scroll_delta > 0.0 { 0.9 } else { 1.1 };
                         self.view.visible_candles = ((self.view.visible_candles as f32 * zoom_factor) as usize)
                             .max(10)
-                            .min(self.data.len());
+                            .min(self.data.len().max(10));
+                        if self.following {
+                            self.view.start_index = follow_start(self.data.len(), self.view.visible_candles);
+                        }
                     }
                 });
             }
