@@ -43,6 +43,13 @@ pub struct Hub<P> {
     updates: broadcast::Sender<HubUpdate>,
 }
 
+/// Without real-time history, Alpaca rejects requests that start within the
+/// last 15 minutes. Near the open, ask from 16 minutes ago instead; the store
+/// drops the pre-market minutes that come back.
+fn old_enough(start: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    start.min(now - Duration::minutes(16))
+}
+
 /// REST bar size used to build `tf`: 1h/4h/1d come from 30m bars, which
 /// line up with the 9:30 open (Alpaca's own hourly bars are clock-aligned).
 fn source_timeframe(tf: TimeFrame) -> TimeFrame {
@@ -71,8 +78,15 @@ impl<P: MarketDataProvider> Hub<P> {
             .cloned()
             .ok_or_else(|| ChartError::DataSource("the market calendar has no past trading days".into()))?;
         let mut store = MinuteStore::new(latest.clone());
-        for bar in provider.bars(&symbol, TimeFrame::M1, latest.open, FeedRole::Live).await? {
-            store.upsert_minute(bar);
+        // A failed seed is not fatal (the calendar call already proved the
+        // key works): the gap filler fetches these minutes later.
+        if let Ok(bars) = provider
+            .bars(&symbol, TimeFrame::M1, old_enough(latest.open, now), FeedRole::Live)
+            .await
+        {
+            for bar in bars {
+                store.upsert_minute(bar);
+            }
         }
         let settled_until = store
             .bars()
@@ -218,7 +232,7 @@ impl<P: MarketDataProvider> Hub<P> {
         };
         let Ok(bars) = self
             .provider
-            .bars(&self.symbol, TimeFrame::M1, from, FeedRole::Live)
+            .bars(&self.symbol, TimeFrame::M1, old_enough(from, Utc::now()), FeedRole::Live)
             .await
         else {
             return;
@@ -318,6 +332,33 @@ mod tests {
             }
         );
         assert!(hub.history(TimeFrame::M5).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn seed_near_the_open_asks_for_old_enough_data() {
+        let now = utc(2026, 7, 1, 13, 35); // five minutes after the open
+        let provider = FakeProvider {
+            days: summer_days(),
+            live_rejects_start_after: Some(now - chrono::Duration::minutes(15)),
+            ..Default::default()
+        };
+        let hub = Hub::new(provider, "SPY".into(), FeedLabel::Iex, 1000, now).await;
+        assert!(hub.is_ok(), "the helper must start near the open");
+        let seed = hub.unwrap().provider().calls.lock().unwrap()[0];
+        assert!(seed.1 <= now - chrono::Duration::minutes(15), "seed start {}", seed.1);
+    }
+
+    #[tokio::test]
+    async fn seed_failure_is_not_fatal() {
+        let now = utc(2026, 7, 1, 15, 0);
+        let provider = FakeProvider {
+            days: summer_days(),
+            // Every Live request fails.
+            live_rejects_start_after: Some(utc(2000, 1, 1, 0, 0)),
+            ..Default::default()
+        };
+        let hub = Hub::new(provider, "SPY".into(), FeedLabel::Iex, 1000, now).await.unwrap();
+        assert!(hub.history(TimeFrame::M1).await.unwrap().is_empty());
     }
 
     #[tokio::test]

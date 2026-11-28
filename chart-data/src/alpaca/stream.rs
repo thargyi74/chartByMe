@@ -132,10 +132,36 @@ pub fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs(2u64.saturating_pow(attempt).min(30))
 }
 
+/// Reconnect and liveness timing for [`run_stream`].
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTiming {
+    pub backoff: fn(u32) -> Duration,
+    /// How often to ping Alpaca so a quiet connection still produces frames.
+    pub ping_every: Duration,
+    /// No frame at all (data or pong) for this long means the connection is
+    /// dead, for example half-open after Wi-Fi drops or the laptop sleeps.
+    pub idle_timeout: Duration,
+}
+
+impl Default for StreamTiming {
+    fn default() -> Self {
+        Self {
+            backoff: backoff_delay,
+            ping_every: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(40),
+        }
+    }
+}
+
 enum SessionEnd {
     /// The connection dropped; `authenticated` says whether it got that far.
     Dropped { authenticated: bool },
-    Fatal(String),
+    /// Alpaca sent an error message and the session ended.
+    Rejected {
+        code: u16,
+        message: String,
+        authenticated: bool,
+    },
     ReceiverGone,
 }
 
@@ -145,6 +171,7 @@ async fn run_session(
     creds: &AlpacaCredentials,
     symbol: &str,
     tx: &mpsc::Sender<LiveEvent>,
+    timing: &StreamTiming,
 ) -> SessionEnd {
     let Ok((ws, _)) = tokio_tungstenite::connect_async(url).await else {
         return SessionEnd::Dropped { authenticated: false };
@@ -154,7 +181,24 @@ async fn run_session(
         return SessionEnd::Dropped { authenticated: false };
     }
     let mut authenticated = false;
-    while let Some(frame) = read.next().await {
+    let mut ping = tokio::time::interval(timing.ping_every);
+    ping.tick().await; // the first tick completes immediately
+    let mut deadline = tokio::time::Instant::now() + timing.idle_timeout;
+    loop {
+        let frame = tokio::select! {
+            frame = read.next() => frame,
+            _ = ping.tick() => {
+                if write.send(Message::Ping(Default::default())).await.is_err() {
+                    return SessionEnd::Dropped { authenticated };
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(deadline) => return SessionEnd::Dropped { authenticated },
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        deadline = tokio::time::Instant::now() + timing.idle_timeout;
         let text = match frame {
             Ok(Message::Text(text)) => text,
             Ok(Message::Close(_)) | Err(_) => break,
@@ -174,8 +218,13 @@ async fn run_session(
                 }
                 StreamEvent::Trade { ts, price, size } => LiveEvent::Trade { ts, price, size },
                 StreamEvent::Bar(c) | StreamEvent::UpdatedBar(c) => LiveEvent::MinuteBar(c),
-                StreamEvent::Error { code, message } if is_fatal(code) => return SessionEnd::Fatal(message),
-                StreamEvent::Error { .. } => return SessionEnd::Dropped { authenticated },
+                StreamEvent::Error { code, message } => {
+                    return SessionEnd::Rejected {
+                        code,
+                        message,
+                        authenticated,
+                    }
+                }
             };
             if tx.send(live).await.is_err() {
                 return SessionEnd::ReceiverGone;
@@ -185,7 +234,8 @@ async fn run_session(
     SessionEnd::Dropped { authenticated }
 }
 
-/// Keeps one live connection open, reconnecting with `backoff` after drops.
+/// Keeps one live connection open, reconnecting with backoff after drops or
+/// a silent connection.
 /// Returns after a fatal error or once `tx`'s receiver is dropped. Never
 /// logs the credentials.
 pub async fn run_stream(
@@ -193,27 +243,39 @@ pub async fn run_stream(
     creds: AlpacaCredentials,
     symbol: String,
     tx: mpsc::Sender<LiveEvent>,
-    backoff: fn(u32) -> Duration,
+    timing: StreamTiming,
 ) {
     let mut attempt = 0u32;
+    let mut ever_authenticated = false;
     loop {
-        match run_session(&url, &creds, &symbol, &tx).await {
-            SessionEnd::Fatal(message) => {
-                let _ = tx.send(LiveEvent::Fatal(message)).await;
-                return;
-            }
+        let authenticated = match run_session(&url, &creds, &symbol, &tx, &timing).await {
             SessionEnd::ReceiverGone => return,
-            SessionEnd::Dropped { authenticated } => {
-                if authenticated {
-                    attempt = 0;
-                }
-                if tx.send(LiveEvent::Disconnected).await.is_err() {
+            SessionEnd::Rejected {
+                code,
+                message,
+                authenticated,
+            } => {
+                ever_authenticated |= authenticated;
+                // After a drop Alpaca may still count our old connection, so a
+                // connection-limit error then is temporary, not a second copy.
+                let temporary = code == 406 && ever_authenticated;
+                if is_fatal(code) && !temporary {
+                    let _ = tx.send(LiveEvent::Fatal(message)).await;
                     return;
                 }
-                tokio::time::sleep(backoff(attempt)).await;
-                attempt = attempt.saturating_add(1);
+                authenticated
             }
+            SessionEnd::Dropped { authenticated } => authenticated,
+        };
+        ever_authenticated |= authenticated;
+        if authenticated {
+            attempt = 0;
         }
+        if tx.send(LiveEvent::Disconnected).await.is_err() {
+            return;
+        }
+        tokio::time::sleep((timing.backoff)(attempt)).await;
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -318,6 +380,38 @@ mod tests {
         assert!(sub.to_text().unwrap().contains("\"subscribe\""));
     }
 
+    fn fast_timing() -> StreamTiming {
+        StreamTiming {
+            backoff: |_| Duration::from_millis(10),
+            ping_every: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(300),
+        }
+    }
+
+    #[tokio::test]
+    async fn detects_a_silent_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // Authenticate, then go silent without closing (a half-open
+            // connection after Wi-Fi drops): never read, so pings go unanswered.
+            let mut first = handshake(&listener).await;
+            authenticate(&mut first).await;
+            let mut second = handshake(&listener).await;
+            authenticate(&mut second).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(first);
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, fast_timing()));
+
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Connected);
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Disconnected);
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Connected);
+        client.abort();
+        server.abort();
+    }
+
     async fn next_event(rx: &mut mpsc::Receiver<LiveEvent>) -> LiveEvent {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -339,7 +433,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
         let (tx, mut rx) = mpsc::channel(16);
-        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, |_| Duration::from_millis(10)));
+        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, fast_timing()));
 
         assert_eq!(next_event(&mut rx).await, LiveEvent::Connected);
         assert!(matches!(next_event(&mut rx).await, LiveEvent::Trade { price, .. } if price == 589.12));
@@ -351,11 +445,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_limit_after_a_reconnect_is_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut first = handshake(&listener).await;
+            authenticate(&mut first).await;
+            first.close(None).await.unwrap();
+            // Alpaca may still hold the old connection when we come back.
+            let mut second = handshake(&listener).await;
+            second
+                .send(Message::Text(r#"[{"T":"error","code":406,"msg":"connection limit exceeded"}]"#.into()))
+                .await
+                .unwrap();
+            let _ = second.close(None).await;
+            let mut third = handshake(&listener).await;
+            authenticate(&mut third).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, fast_timing()));
+
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Connected);
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Disconnected);
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Disconnected);
+        assert_eq!(next_event(&mut rx).await, LiveEvent::Connected);
+        client.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn stops_on_fatal_error() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (tx, mut rx) = mpsc::channel(16);
-        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, |_| Duration::from_millis(10)));
+        let client = tokio::spawn(run_stream(url, creds(), "SPY".into(), tx, fast_timing()));
 
         let mut ws = handshake(&listener).await;
         ws.send(Message::Text(r#"[{"T":"error","code":402,"msg":"auth failed"}]"#.into())).await.unwrap();

@@ -17,6 +17,9 @@ pub struct FakeProvider {
     pub history: HashMap<TimeFrame, Vec<Candle>>,
     /// One-minute bars served for `FeedRole::Live` (seed and gap filler).
     pub live_minutes: Mutex<Vec<Candle>>,
+    /// Like a plan without real-time history: `Live` requests starting after
+    /// this time fail.
+    pub live_rejects_start_after: Option<DateTime<Utc>>,
     pub calls: Mutex<Vec<Call>>,
 }
 
@@ -29,6 +32,9 @@ impl MarketDataProvider for FakeProvider {
         role: FeedRole,
     ) -> ChartResult<Vec<Candle>> {
         self.calls.lock().unwrap().push((tf, start, role));
+        if role == FeedRole::Live && self.live_rejects_start_after.is_some_and(|limit| start > limit) {
+            return Err(chart_common::ChartError::DataSource("recent data not permitted".into()));
+        }
         let source = match role {
             FeedRole::History => self.history.get(&tf).cloned().unwrap_or_default(),
             FeedRole::Live => self.live_minutes.lock().unwrap().clone(),

@@ -87,7 +87,7 @@ impl MarketDataProvider for AlpacaProvider {
             self.creds.clone(),
             symbol,
             tx,
-            backoff_delay,
+            StreamTiming::default(),
         ));
         rx
     }
