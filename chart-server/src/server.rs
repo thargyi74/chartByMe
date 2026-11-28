@@ -7,7 +7,7 @@ use axum::http::{header::ORIGIN, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use chart_common::{ClientMessage, ServerMessage, TimeFrame};
+use chart_common::{ClientMessage, FeedStatus, ServerMessage, TimeFrame};
 use chart_data::MarketDataProvider;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
@@ -27,16 +27,29 @@ pub fn allowed_origins(port: u16) -> Vec<String> {
     ]
 }
 
+/// How long a client waits before asking again for history that failed.
+pub const HISTORY_RETRY: Duration = Duration::from_secs(5);
+
 struct AppState<P> {
     hub: Arc<Hub<P>>,
     allowed: Vec<String>,
+    history_retry: Duration,
 }
 
-pub fn router<P: MarketDataProvider>(hub: Arc<Hub<P>>, dist_dir: PathBuf, allowed: Vec<String>) -> Router {
+pub fn router<P: MarketDataProvider>(
+    hub: Arc<Hub<P>>,
+    dist_dir: PathBuf,
+    allowed: Vec<String>,
+    history_retry: Duration,
+) -> Router {
     Router::new()
         .route("/ws", get(ws_handler::<P>))
         .fallback_service(ServeDir::new(dist_dir))
-        .with_state(Arc::new(AppState { hub, allowed }))
+        .with_state(Arc::new(AppState {
+            hub,
+            allowed,
+            history_retry,
+        }))
 }
 
 async fn ws_handler<P: MarketDataProvider>(
@@ -55,7 +68,10 @@ async fn ws_handler<P: MarketDataProvider>(
         }
     }
     let hub = state.hub.clone();
-    upgrade.on_upgrade(move |socket| client_session(socket, hub))
+    let history_retry = state.history_retry;
+    upgrade.on_upgrade(move |socket| async move {
+        let _ = client_session(socket, hub, history_retry).await;
+    })
 }
 
 async fn send(socket: &mut WebSocket, msg: &ServerMessage) -> Result<(), ()> {
@@ -63,16 +79,41 @@ async fn send(socket: &mut WebSocket, msg: &ServerMessage) -> Result<(), ()> {
     socket.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
+const HISTORY_ERROR: &str = "couldn't load chart history — retrying";
+
+/// Whether this client is still owed history, and when to ask again.
+struct HistoryRetry {
+    missing: bool,
+    at: tokio::time::Instant,
+    every: Duration,
+}
+
+/// Sends history for `timeframe`. If it can't be loaded, the client gets an
+/// error status (otherwise it would sit empty under "Live") and a retry is
+/// scheduled; once it loads, the real status replaces the error.
 async fn send_history<P: MarketDataProvider>(
     socket: &mut WebSocket,
     hub: &Hub<P>,
     timeframe: TimeFrame,
+    retry: &mut HistoryRetry,
 ) -> Result<(), ()> {
     match hub.history(timeframe).await {
-        Ok(candles) => send(socket, &ServerMessage::History { timeframe, candles }).await,
-        // History failures are transient (network); the client keeps its
-        // status line and live bars still arrive.
-        Err(_) => Ok(()),
+        Ok(candles) => {
+            send(socket, &ServerMessage::History { timeframe, candles }).await?;
+            if std::mem::take(&mut retry.missing) {
+                // The hub only broadcasts status changes, so resend it here.
+                send(socket, &ServerMessage::Status { status: hub.status(Utc::now()) }).await?;
+            }
+            Ok(())
+        }
+        Err(_) => {
+            retry.missing = true;
+            retry.at = tokio::time::Instant::now() + retry.every;
+            let status = FeedStatus::Error {
+                message: HISTORY_ERROR.to_string(),
+            };
+            send(socket, &ServerMessage::Status { status }).await
+        }
     }
 }
 
@@ -86,7 +127,12 @@ fn parse_subscribe(text: &str) -> Option<TimeFrame> {
 /// bar touched since the last one, so corrections and backfill are never lost.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 
-async fn client_session<P: MarketDataProvider>(mut socket: WebSocket, hub: Arc<Hub<P>>) {
+/// One browser connection; returns when it closes or a send fails.
+async fn client_session<P: MarketDataProvider>(
+    mut socket: WebSocket,
+    hub: Arc<Hub<P>>,
+    history_retry: Duration,
+) -> Result<(), ()> {
     let mut updates = hub.subscribe_updates();
     let mut timeframe = loop {
         match socket.recv().await {
@@ -95,15 +141,17 @@ async fn client_session<P: MarketDataProvider>(mut socket: WebSocket, hub: Arc<H
                     break tf;
                 }
             }
-            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
             Some(Ok(_)) => {}
         }
     };
-    if send(&mut socket, &ServerMessage::Status { status: hub.status(Utc::now()) }).await.is_err()
-        || send_history(&mut socket, &hub, timeframe).await.is_err()
-    {
-        return;
-    }
+    let mut retry = HistoryRetry {
+        missing: false,
+        at: tokio::time::Instant::now(),
+        every: history_retry,
+    };
+    send(&mut socket, &ServerMessage::Status { status: hub.status(Utc::now()) }).await?;
+    send_history(&mut socket, &hub, timeframe, &mut retry).await?;
     let mut pending: BTreeSet<DateTime<Utc>> = BTreeSet::new();
     let mut flush = tokio::time::interval(FLUSH_EVERY);
     loop {
@@ -112,40 +160,33 @@ async fn client_session<P: MarketDataProvider>(mut socket: WebSocket, hub: Arc<H
                 Ok(HubUpdate::Minute(minute)) => {
                     pending.insert(minute);
                 }
-                Ok(HubUpdate::Status(status)) => {
-                    if send(&mut socket, &ServerMessage::Status { status }).await.is_err() {
-                        return;
-                    }
-                }
+                Ok(HubUpdate::Status(status)) => send(&mut socket, &ServerMessage::Status { status }).await?,
                 Err(RecvError::Lagged(_)) => {
                     pending.clear();
-                    if send_history(&mut socket, &hub, timeframe).await.is_err() {
-                        return;
-                    }
+                    send_history(&mut socket, &hub, timeframe, &mut retry).await?;
                 }
-                Err(RecvError::Closed) => return,
+                Err(RecvError::Closed) => return Ok(()),
             },
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(tf) = parse_subscribe(&text) {
                         timeframe = tf;
                         pending.clear();
-                        if send_history(&mut socket, &hub, timeframe).await.is_err() {
-                            return;
-                        }
+                        send_history(&mut socket, &hub, timeframe, &mut retry).await?;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
                 Some(Ok(_)) => {}
             },
+            _ = tokio::time::sleep_until(retry.at), if retry.missing => {
+                send_history(&mut socket, &hub, timeframe, &mut retry).await?;
+            }
             _ = flush.tick() => {
                 let mut sent = BTreeSet::new();
                 for minute in std::mem::take(&mut pending) {
                     if let Some(candle) = hub.bucket_bar(timeframe, minute) {
-                        if sent.insert(candle.timestamp)
-                            && send(&mut socket, &ServerMessage::Bar { timeframe, candle }).await.is_err()
-                        {
-                            return;
+                        if sent.insert(candle.timestamp) {
+                            send(&mut socket, &ServerMessage::Bar { timeframe, candle }).await?;
                         }
                     }
                 }
@@ -157,9 +198,9 @@ async fn client_session<P: MarketDataProvider>(mut socket: WebSocket, hub: Arc<H
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{provider_on_july_1, utc};
+    use crate::fake::{provider_on_july_1, utc, FakeProvider};
     use crate::hub::Hub;
-    use chart_common::{ClientMessage, FeedLabel, ServerMessage, TimeFrame};
+    use chart_common::{ClientMessage, FeedLabel, FeedStatus, ServerMessage, TimeFrame};
     use chart_data::LiveEvent;
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
@@ -176,14 +217,18 @@ mod tests {
     }
 
     async fn start() -> Running {
-        let hub = Hub::new(provider_on_july_1(), "SPY".into(), FeedLabel::Iex, 1000, utc(2026, 7, 1, 15, 0))
+        start_with(provider_on_july_1(), HISTORY_RETRY).await
+    }
+
+    async fn start_with(provider: FakeProvider, history_retry: Duration) -> Running {
+        let hub = Hub::new(provider, "SPY".into(), FeedLabel::Iex, 1000, utc(2026, 7, 1, 15, 0))
             .await
             .unwrap();
         let dist = tempfile::tempdir().unwrap();
         std::fs::write(dist.path().join("index.html"), "ok").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = router(hub.clone(), dist.path().to_path_buf(), allowed_origins(addr.port()));
+        let app = router(hub.clone(), dist.path().to_path_buf(), allowed_origins(addr.port()), history_retry);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Running { addr, hub, _dist: dist }
     }
@@ -222,6 +267,36 @@ mod tests {
                 assert_eq!(candles.len(), 16);
             }
             other => panic!("expected history, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn history_failure_shows_an_error_then_retries() {
+        let provider = FakeProvider {
+            history_failures: std::sync::Mutex::new(1),
+            ..provider_on_july_1()
+        };
+        let running = start_with(provider, Duration::from_millis(100)).await;
+        let mut ws = connect(running.addr).await;
+        subscribe(&mut ws, TimeFrame::H1).await;
+        let wait = Duration::from_secs(2);
+        let first = next_message(&mut ws, wait).await;
+        assert!(matches!(first, Some(ServerMessage::Status { .. })), "{first:?}");
+        match next_message(&mut ws, wait).await {
+            Some(ServerMessage::Status {
+                status: FeedStatus::Error { message },
+            }) => assert!(message.contains("history"), "{message}"),
+            other => panic!("expected an error status, got {other:?}"),
+        }
+        match next_message(&mut ws, wait).await {
+            Some(ServerMessage::History { candles, .. }) => assert_eq!(candles.len(), 16),
+            other => panic!("expected history after the retry, got {other:?}"),
+        }
+        match next_message(&mut ws, wait).await {
+            Some(ServerMessage::Status { status }) => {
+                assert!(!matches!(status, FeedStatus::Error { .. }), "{status:?}")
+            }
+            other => panic!("expected the real status again, got {other:?}"),
         }
     }
 

@@ -114,6 +114,11 @@ async fn run<P: MarketDataProvider>(
     if !no_open {
         let _ = open::that(&url);
     }
-    let app = server::router(hub, cfg.server.dist_dir.clone(), server::allowed_origins(port));
+    let app = server::router(
+        hub,
+        cfg.server.dist_dir.clone(),
+        server::allowed_origins(port),
+        server::HISTORY_RETRY,
+    );
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }

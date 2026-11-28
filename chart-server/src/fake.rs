@@ -20,6 +20,8 @@ pub struct FakeProvider {
     /// Like a plan without real-time history: `Live` requests starting after
     /// this time fail.
     pub live_rejects_start_after: Option<DateTime<Utc>>,
+    /// The next this-many `History` requests fail, like a network blip.
+    pub history_failures: Mutex<u32>,
     pub calls: Mutex<Vec<Call>>,
 }
 
@@ -34,6 +36,13 @@ impl MarketDataProvider for FakeProvider {
         self.calls.lock().unwrap().push((tf, start, role));
         if role == FeedRole::Live && self.live_rejects_start_after.is_some_and(|limit| start > limit) {
             return Err(chart_common::ChartError::DataSource("recent data not permitted".into()));
+        }
+        if role == FeedRole::History {
+            let mut failures = self.history_failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(chart_common::ChartError::DataSource("history unavailable".into()));
+            }
         }
         let source = match role {
             FeedRole::History => self.history.get(&tf).cloned().unwrap_or_default(),
