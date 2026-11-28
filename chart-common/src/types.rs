@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Represents a single OHLCV (Open, High, Low, Close, Volume) candle
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
     pub timestamp: DateTime<Utc>,
     pub open: f64,
@@ -14,7 +14,7 @@ pub struct Candle {
 }
 
 /// Time frame for chart data
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum TimeFrame {
     M1,   // 1 minute
     M5,   // 5 minutes
