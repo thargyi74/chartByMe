@@ -414,9 +414,15 @@ impl ChartByMeWebApp {
     fn use_sample_data(&mut self, count: usize) {
         self.sample_mode = true;
         self.feed = None;
-        self.following = false;
         self.data = generate_sample_data(count);
+        self.reset_view();
+    }
+
+    /// Default zoom showing the newest candles; on live data, follow again.
+    fn reset_view(&mut self) {
         self.view = ChartView::default();
+        self.view.start_index = follow_start(self.data.len(), self.view.visible_candles);
+        self.following = !self.sample_mode;
     }
     
     fn update_view(&mut self) {
@@ -556,7 +562,7 @@ impl eframe::App for ChartByMeWebApp {
                         ui.checkbox(&mut self.interaction.show_crosshair, "Show Crosshair");
                         
                         if ui.button("Reset View").clicked() {
-                            self.view = ChartView::default();
+                            self.reset_view();
                         }
                         
                         ui.add_space(20.0);
