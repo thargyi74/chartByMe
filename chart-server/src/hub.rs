@@ -41,6 +41,8 @@ pub struct Hub<P> {
     label: FeedLabel,
     history_bars: usize,
     state: Mutex<HubState>,
+    /// One prior-sessions fetch per timeframe at a time.
+    history_gates: Mutex<HashMap<TimeFrame, Arc<tokio::sync::Mutex<()>>>>,
     updates: broadcast::Sender<HubUpdate>,
 }
 
@@ -114,6 +116,7 @@ impl<P: MarketDataProvider> Hub<P> {
                 settled_until,
                 last_status: None,
             }),
+            history_gates: Mutex::new(HashMap::new()),
             updates,
         }))
     }
@@ -129,6 +132,16 @@ impl<P: MarketDataProvider> Hub<P> {
 
     /// History for `tf`: prior sessions plus the latest session so far.
     pub async fn history(&self, tf: TimeFrame) -> ChartResult<Vec<Candle>> {
+        // A second tab asking for the same timeframe waits for the first
+        // fetch, then finds the cache filled instead of asking Alpaca again.
+        let gate = self
+            .history_gates
+            .lock()
+            .expect("history gates lock poisoned")
+            .entry(tf)
+            .or_default()
+            .clone();
+        let _fetching = gate.lock().await;
         let (cached, latest, calendar) = {
             let st = self.lock();
             (st.cache.get(&tf).cloned(), st.store.session().clone(), st.calendar.clone())
@@ -360,6 +373,22 @@ mod tests {
                 next_open: trading_day(2026, 8, 10).open
             }
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_history_requests_fetch_once() {
+        let hub = hub(provider_on_july_1(), utc(2026, 7, 1, 15, 0)).await;
+        let (a, b) = tokio::join!(hub.history(TimeFrame::H1), hub.history(TimeFrame::H1));
+        assert_eq!(a.unwrap(), b.unwrap());
+        let history_calls = hub
+            .provider()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, role)| *role == FeedRole::History)
+            .count();
+        assert_eq!(history_calls, 1, "two tabs on one timeframe should share one fetch");
     }
 
     #[tokio::test]

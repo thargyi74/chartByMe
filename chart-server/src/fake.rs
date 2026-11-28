@@ -33,6 +33,8 @@ impl MarketDataProvider for FakeProvider {
         start: DateTime<Utc>,
         role: FeedRole,
     ) -> ChartResult<Vec<Candle>> {
+        // Like a real request, give other tasks a chance to run meanwhile.
+        tokio::task::yield_now().await;
         self.calls.lock().unwrap().push((tf, start, role));
         if role == FeedRole::Live && self.live_rejects_start_after.is_some_and(|limit| start > limit) {
             return Err(chart_common::ChartError::DataSource("recent data not permitted".into()));
