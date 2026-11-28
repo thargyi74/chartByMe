@@ -51,8 +51,13 @@ impl MarketDataProvider for FakeProvider {
         Ok(source.into_iter().filter(|c| c.timestamp >= start).collect())
     }
 
-    async fn calendar(&self, _start: NaiveDate, _end: NaiveDate) -> ChartResult<Vec<TradingDay>> {
-        Ok(self.days.clone())
+    async fn calendar(&self, start: NaiveDate, end: NaiveDate) -> ChartResult<Vec<TradingDay>> {
+        Ok(self
+            .days
+            .iter()
+            .filter(|d| d.date >= start && d.date <= end)
+            .cloned()
+            .collect())
     }
 
     fn live(&self, _symbol: &str) -> mpsc::Receiver<LiveEvent> {

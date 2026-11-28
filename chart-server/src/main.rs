@@ -93,6 +93,14 @@ async fn run<P: MarketDataProvider>(
             }
         });
     }
+    let refresher = Arc::clone(&hub);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            every.tick().await;
+            refresher.refresh_calendar(Utc::now()).await;
+        }
+    });
     let ticker = Arc::clone(&hub);
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(5));

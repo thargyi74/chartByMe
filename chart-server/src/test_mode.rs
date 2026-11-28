@@ -75,7 +75,10 @@ mod tests {
     async fn adds_an_all_day_session_for_today() {
         let now = utc(2026, 7, 1, 23, 0);
         let p = TestStreamProvider::new(provider_on_july_1(), now);
-        let days = p.calendar(now.date_naive(), now.date_naive()).await.unwrap();
+        let days = p
+            .calendar(now.date_naive() - chrono::Days::new(7), now.date_naive())
+            .await
+            .unwrap();
         let today: Vec<_> = days.iter().filter(|d| d.open <= now && now < d.close).collect();
         assert_eq!(today.len(), 1, "exactly one session covers now");
         assert_eq!(today[0].open, utc(2026, 7, 1, 0, 0));

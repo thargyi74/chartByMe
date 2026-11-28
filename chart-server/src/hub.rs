@@ -23,6 +23,8 @@ pub enum HubUpdate {
 }
 
 struct HubState {
+    /// Replaced by [`Hub::refresh_calendar`]; take a clone before awaiting.
+    calendar: Arc<SessionCalendar>,
     store: MinuteStore,
     /// Prior-session bars per timeframe, fetched on first request.
     cache: HashMap<TimeFrame, Vec<Candle>>,
@@ -38,7 +40,6 @@ pub struct Hub<P> {
     symbol: String,
     label: FeedLabel,
     history_bars: usize,
-    calendar: SessionCalendar,
     state: Mutex<HubState>,
     updates: broadcast::Sender<HubUpdate>,
 }
@@ -48,6 +49,15 @@ pub struct Hub<P> {
 /// drops the pre-market minutes that come back.
 fn old_enough(start: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     start.min(now - Duration::minutes(16))
+}
+
+/// Five years back (enough sessions for 1000 daily bars) and 30 days ahead.
+async fn load_calendar<P: MarketDataProvider>(provider: &P, now: DateTime<Utc>) -> ChartResult<SessionCalendar> {
+    let today = now.date_naive();
+    let days = provider
+        .calendar(today - Days::new(5 * 366), today + Days::new(30))
+        .await?;
+    Ok(SessionCalendar::new(days))
 }
 
 /// REST bar size used to build `tf`: 1h/4h/1d come from 30m bars, which
@@ -68,11 +78,7 @@ impl<P: MarketDataProvider> Hub<P> {
         history_bars: usize,
         now: DateTime<Utc>,
     ) -> ChartResult<Arc<Self>> {
-        let today = now.date_naive();
-        let days = provider
-            .calendar(today - Days::new(5 * 366), today + Days::new(30))
-            .await?;
-        let calendar = SessionCalendar::new(days);
+        let calendar = load_calendar(&provider, now).await?;
         let latest = calendar
             .latest_session(now)
             .cloned()
@@ -99,8 +105,8 @@ impl<P: MarketDataProvider> Hub<P> {
             symbol,
             label,
             history_bars,
-            calendar,
             state: Mutex::new(HubState {
+                calendar: Arc::new(calendar),
                 store,
                 cache: HashMap::new(),
                 connected: false,
@@ -123,14 +129,14 @@ impl<P: MarketDataProvider> Hub<P> {
 
     /// History for `tf`: prior sessions plus the latest session so far.
     pub async fn history(&self, tf: TimeFrame) -> ChartResult<Vec<Candle>> {
-        let (cached, latest) = {
+        let (cached, latest, calendar) = {
             let st = self.lock();
-            (st.cache.get(&tf).cloned(), st.store.session().clone())
+            (st.cache.get(&tf).cloned(), st.store.session().clone(), st.calendar.clone())
         };
         let mut bars = match cached {
             Some(bars) => bars,
             None => {
-                let first = self.calendar.days_before(&latest, sessions_needed(tf, self.history_bars));
+                let first = calendar.days_before(&latest, sessions_needed(tf, self.history_bars));
                 let raw: Vec<Candle> = self
                     .provider
                     .bars(&self.symbol, source_timeframe(tf), first.open, FeedRole::History)
@@ -138,7 +144,7 @@ impl<P: MarketDataProvider> Hub<P> {
                     .into_iter()
                     .filter(|c| c.timestamp < latest.open)
                     .collect();
-                let prior = aggregate(&raw, tf, &self.calendar);
+                let prior = aggregate(&raw, tf, &calendar);
                 let mut st = self.lock();
                 if st.store.session() == &latest {
                     st.cache.entry(tf).or_insert_with(|| prior.clone());
@@ -147,13 +153,14 @@ impl<P: MarketDataProvider> Hub<P> {
             }
         };
         let st = self.lock();
-        bars.extend(aggregate(&st.store.bars(), tf, &self.calendar));
+        bars.extend(aggregate(&st.store.bars(), tf, &calendar));
         Ok(bars)
     }
 
     /// The current `tf` bar containing `minute`.
     pub fn bucket_bar(&self, tf: TimeFrame, minute: DateTime<Utc>) -> Option<Candle> {
-        live::bucket_bar(&self.lock().store, &self.calendar, tf, minute)
+        let st = self.lock();
+        live::bucket_bar(&st.store, &st.calendar, tf, minute)
     }
 
     fn status_of(&self, st: &HubState, now: DateTime<Utc>) -> FeedStatus {
@@ -163,9 +170,9 @@ impl<P: MarketDataProvider> Hub<P> {
             }
         } else if !st.connected {
             FeedStatus::Reconnecting
-        } else if self.calendar.day_containing(now).is_none() {
+        } else if st.calendar.day_containing(now).is_none() {
             FeedStatus::MarketClosed {
-                next_open: self.calendar.next_open(now).unwrap_or(now),
+                next_open: st.calendar.next_open(now).unwrap_or(now),
             }
         } else {
             FeedStatus::Live { feed: self.label }
@@ -258,15 +265,32 @@ impl<P: MarketDataProvider> Hub<P> {
         }
     }
 
+    /// Fetches the calendar again when it covers fewer than 10 more days, so
+    /// a helper left running past the first month still finds sessions. A
+    /// failed or empty result keeps the current calendar. Call hourly.
+    pub async fn refresh_calendar(&self, now: DateTime<Utc>) {
+        let last_day = self.lock().calendar.days().last().map(|d| d.date);
+        if last_day.is_some_and(|last| last >= now.date_naive() + Days::new(10)) {
+            return;
+        }
+        let Ok(calendar) = load_calendar(&self.provider, now).await else {
+            return;
+        };
+        if calendar.latest_session(now).is_some() {
+            self.lock().calendar = Arc::new(calendar);
+        }
+    }
+
     /// Rolls to a new session at its open and broadcasts status changes
     /// (for example at the close). Call every few seconds.
     pub fn tick(&self, now: DateTime<Utc>) {
         let mut st = self.lock();
-        if let Some(latest) = self.calendar.latest_session(now) {
+        let calendar = st.calendar.clone();
+        if let Some(latest) = calendar.latest_session(now) {
             if latest.date != st.store.session().date {
                 let finished = st.store.bars();
                 for (tf, bars) in st.cache.iter_mut() {
-                    bars.extend(aggregate(&finished, *tf, &self.calendar));
+                    bars.extend(aggregate(&finished, *tf, &calendar));
                 }
                 st.store = MinuteStore::new(latest.clone());
                 st.settled_until = latest.open;
@@ -279,7 +303,7 @@ impl<P: MarketDataProvider> Hub<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{provider_on_july_1, run, summer_days, utc, FakeProvider};
+    use crate::fake::{provider_on_july_1, run, summer_days, trading_day, utc, FakeProvider};
     use chart_common::{FeedLabel, FeedStatus, TimeFrame};
     use chart_data::{FeedRole, LiveEvent};
     use std::collections::HashMap;
@@ -314,6 +338,28 @@ mod tests {
             ]
         );
         assert_eq!(calls[0].1, utc(2026, 7, 1, 13, 30));
+    }
+
+    #[tokio::test]
+    async fn calendar_refresh_reaches_past_the_first_month() {
+        let mut days = summer_days();
+        days.push(trading_day(2026, 8, 10));
+        let provider = FakeProvider {
+            days,
+            ..Default::default()
+        };
+        let hub = hub(provider, utc(2026, 7, 1, 15, 0)).await;
+        let saturday = utc(2026, 8, 8, 15, 0);
+        hub.on_live_event_at(LiveEvent::Connected, saturday);
+        // Loaded on 07-01, the calendar only reaches 07-31.
+        assert_eq!(hub.status(saturday), FeedStatus::MarketClosed { next_open: saturday });
+        hub.refresh_calendar(utc(2026, 8, 7, 15, 0)).await;
+        assert_eq!(
+            hub.status(saturday),
+            FeedStatus::MarketClosed {
+                next_open: trading_day(2026, 8, 10).open
+            }
+        );
     }
 
     #[tokio::test]
