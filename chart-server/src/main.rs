@@ -1,4 +1,7 @@
 mod config;
+#[cfg(test)]
+mod fake;
+mod hub;
 
 use std::process::ExitCode;
 

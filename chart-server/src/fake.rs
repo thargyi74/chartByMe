@@ -1,0 +1,88 @@
+//! In-memory `MarketDataProvider` for tests.
+
+use chart_common::{new_york_to_utc, Candle, ChartResult, TimeFrame};
+use chart_data::session::TradingDay;
+use chart_data::{FeedRole, LiveEvent, MarketDataProvider};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
+
+pub type Call = (TimeFrame, DateTime<Utc>, FeedRole);
+
+#[derive(Default)]
+pub struct FakeProvider {
+    pub days: Vec<TradingDay>,
+    /// Bars served for `FeedRole::History`, per requested timeframe.
+    pub history: HashMap<TimeFrame, Vec<Candle>>,
+    /// One-minute bars served for `FeedRole::Live` (seed and gap filler).
+    pub live_minutes: Mutex<Vec<Candle>>,
+    pub calls: Mutex<Vec<Call>>,
+}
+
+impl MarketDataProvider for FakeProvider {
+    async fn bars(
+        &self,
+        _symbol: &str,
+        tf: TimeFrame,
+        start: DateTime<Utc>,
+        role: FeedRole,
+    ) -> ChartResult<Vec<Candle>> {
+        self.calls.lock().unwrap().push((tf, start, role));
+        let source = match role {
+            FeedRole::History => self.history.get(&tf).cloned().unwrap_or_default(),
+            FeedRole::Live => self.live_minutes.lock().unwrap().clone(),
+        };
+        Ok(source.into_iter().filter(|c| c.timestamp >= start).collect())
+    }
+
+    async fn calendar(&self, _start: NaiveDate, _end: NaiveDate) -> ChartResult<Vec<TradingDay>> {
+        Ok(self.days.clone())
+    }
+
+    fn live(&self, _symbol: &str) -> mpsc::Receiver<LiveEvent> {
+        mpsc::channel(1).1
+    }
+}
+
+pub fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+}
+
+pub fn trading_day(y: i32, m: u32, d: u32) -> TradingDay {
+    let date = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    TradingDay {
+        date,
+        open: new_york_to_utc(date, NaiveTime::from_hms_opt(9, 30, 0).unwrap()),
+        close: new_york_to_utc(date, NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+    }
+}
+
+/// Mon 2026-06-29 .. Mon 2026-07-06 (07-03 is the Independence Day holiday).
+pub fn summer_days() -> Vec<TradingDay> {
+    vec![
+        trading_day(2026, 6, 29),
+        trading_day(2026, 6, 30),
+        trading_day(2026, 7, 1),
+        trading_day(2026, 7, 2),
+        trading_day(2026, 7, 6),
+    ]
+}
+
+pub fn flat(ts: DateTime<Utc>, price: f64, volume: f64) -> Candle {
+    Candle {
+        timestamp: ts,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume,
+    }
+}
+
+/// `count` bars of `step` minutes starting at `start`.
+pub fn run(start: DateTime<Utc>, step: i64, count: i64) -> Vec<Candle> {
+    (0..count)
+        .map(|i| flat(start + Duration::minutes(step * i), 100.0 + i as f64 * 0.01, 10.0))
+        .collect()
+}
