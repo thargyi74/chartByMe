@@ -114,6 +114,17 @@ pub fn parse_calendar(json: &str) -> ChartResult<Vec<TradingDay>> {
 }
 
 /// Alpaca REST client. The key travels only in request headers.
+/// Longest a REST request may take; reqwest has no limit by default, and a
+/// hung request would freeze the browser session waiting on it.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn http_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 pub struct AlpacaRest {
     client: reqwest::Client,
     creds: AlpacaCredentials,
@@ -123,6 +134,13 @@ pub struct AlpacaRest {
 
 impl AlpacaRest {
     /// `paper` picks the Trading API host that serves the market calendar.
+    /// Fails requests that take longer than `timeout` instead of waiting
+    /// forever on a stalled connection.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.client = http_client(timeout);
+        self
+    }
+
     pub fn new(creds: AlpacaCredentials, paper: bool) -> Self {
         let trading = if paper { PAPER_TRADING_BASE } else { LIVE_TRADING_BASE };
         Self::with_bases(creds, DATA_BASE, trading)
@@ -134,7 +152,7 @@ impl AlpacaRest {
         trading_base: impl Into<String>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(REQUEST_TIMEOUT),
             creds,
             data_base: data_base.into(),
             trading_base: trading_base.into(),
@@ -197,6 +215,28 @@ mod tests {
     use super::*;
     use chart_common::TimeFrame;
     use chrono::{NaiveDate, TimeZone, Utc};
+
+    #[tokio::test]
+    async fn a_hung_request_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Accept connections but never answer, like a stalled network.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let creds = AlpacaCredentials {
+            key_id: "k".into(),
+            secret: "s".into(),
+        };
+        let rest = AlpacaRest::with_bases(creds, base.clone(), base).with_timeout(std::time::Duration::from_millis(200));
+        let day = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rest.calendar(day, day)).await;
+        assert!(matches!(result, Ok(Err(_))), "the request must fail on its own, not hang");
+        server.abort();
+    }
 
     #[test]
     fn parses_bars_page() {
