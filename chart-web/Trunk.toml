@@ -12,3 +12,8 @@ port = 8080
 
 # Open browser automatically
 open = true
+
+# Forward the live-data WebSocket to chart-server during `trunk serve`.
+[[proxy]]
+backend = "ws://127.0.0.1:8787/ws"
+ws = true
