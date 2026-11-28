@@ -84,6 +84,13 @@ Alpaca WebSocket (live)┴─▶ chart-server (native, 127.0.0.1 only, holds key
   - Get holidays and early closes (for example, 1:00 p.m. days) from Alpaca's market calendar, not a hard-coded table.
   - Drop trades and bars outside the session.
 - **[call] Timeframes:** keep the web app's existing dropdown: 1m, 5m, 15m, 30m, 1h, 4h, 1d.
+- **[owner] 1m is the main view:** the chart opens on 1m bars.
+- **[owner OK] Free-plan 15-minute limit:** Alpaca's docs show the free plan limits *all* stock history, IEX included, to data older than 15 minutes. The latest session is built from three sources:
+  - REST 1Min bars, up to whatever the plan allows
+  - the live stream
+  - a 60-second gap filler that fetches missing minutes as they become available
+  
+  Starting the helper mid-session leaves the newest ~15 minutes empty at first. They fill in automatically. Starting before 9:30, or using the paid plan, avoids the gap.
 - **[call] Bar alignment matches TradingView regular-session charts.**
   - Intraday bars line up with the 9:30 open.
   - The last bar of a day can be shorter. For example, the final 1h bar runs 15:30–16:00.
